@@ -382,7 +382,7 @@
 <script>
 (function(){
   'use strict';
-  var APP_VERSION = '2026-09-26a';
+  var APP_VERSION = '2026-12-06a';
   var pendingImportData = null;
   var TR_MONTHS = ["Ocak","Şubat","Mart","Nisan","Mayıs","Haziran","Temmuz","Ağustos","Eylül","Ekim","Kasım","Aralık"];
   var TR_MONTHS_SHORT = ["Oca","Şub","Mar","Nis","May","Haz","Tem","Ağu","Eyl","Eki","Kas","Ara"];
@@ -438,6 +438,24 @@
     "Ofis Sigorta":"Ofis Gider", "Ofis Aidatı":"Ofis Gider", "Ofis Stopaj":"Ofis Gider",
     "Ofis Genel Gider":"Ofis Gider"
   };
+  // Aya göre değişen limitler. Tanımlı aralıkların dışında Plan'daki rakam geçerlidir.
+  // from/to dahil, "YYYY-MM". Panel o ayın limitini buradan alır; limiti 0 olup harcama da
+  // olmayan kalem o ay listede gösterilmez.
+  var PLAN_OVERRIDES = [
+    {name:"Kreş", to:"2026-11", planned:32000, note:"Kasım 2026'ya kadar 32.000"},
+    {name:"Kreş", from:"2027-05", planned:0, note:"Mayıs 2027'den itibaren yok"},
+    {name:"Araba kredisi", from:"2027-04", planned:0, note:"Son ödeme 3 Mart 2027"}
+  ];
+  function plannedFor(name, base, monthKey){
+    for(var i=0;i<PLAN_OVERRIDES.length;i++){
+      var o = PLAN_OVERRIDES[i];
+      if(o.name !== name) continue;
+      if(o.from && monthKey < o.from) continue;
+      if(o.to && monthKey > o.to) continue;
+      return o.planned;
+    }
+    return base;
+  }
   var FIXED_CATEGORY_NAMES = ["Ev kirası","Ev aidatı","Kredi Kartı Kredisi","Kreş","Ofis Gider","Fatura","Jimnastik","LG TV Taksit","Araba kredisi"];
   var SAVINGS_INSTRUMENTS = ["TL Nakit", "Altın (gram)", "Dolar", "Euro", "Hisse Senedi", "Fon"];
   var OTHER_CATEGORY = "Diğer (tanımsız kategori)";
@@ -560,6 +578,33 @@
     if(instrument === 'Euro'){ return '€' + amount.toLocaleString('tr-TR', {maximumFractionDigits:2}); }
     return fmtTRY(amount);
   }
+  // Canlı kur: Truncgil Finans (anahtarsız, CORS açık). Varlık değeri için "alış" fiyatı kullanılır
+  // (elindekini bugün bozdursan alacağın tutar). Alınamazsa Sheet'teki yedek kur geçerli.
+  var RATES_URL = 'https://finans.truncgil.com/v4/today.json';
+  var ratesFetchedAt = 0;
+  function activeRates(){ return state.liveRates || state.config.currentRates; }
+  var ratesRetries = 0;
+  function retryRatesLater(){
+    ratesFetchedAt = 0;
+    if(ratesRetries < 3){ ratesRetries++; setTimeout(fetchLiveRates, 20000); }
+  }
+  async function fetchLiveRates(){
+    var now = Date.now();
+    if(now - ratesFetchedAt < 15 * 60000) return;
+    ratesFetchedAt = now;
+    try{
+      var res = await fetch(RATES_URL, {cache:'no-store'});
+      if(!res.ok){ retryRatesLater(); return; }
+      var d = await res.json();
+      var g = d && d.GRA && Number(d.GRA.Buying), u = d && d.USD && Number(d.USD.Buying), eu = d && d.EUR && Number(d.EUR.Buying);
+      if(!(g > 0 && u > 0 && eu > 0)){ retryRatesLater(); return; }
+      ratesRetries = 0;
+      var at = String(d.Update_Date || '').slice(0, 16);
+      state.liveRates = {gramAltin: g, usd: u, eur: eu, at: at || 'bugün'};
+      // Yalnız Birikim sekmesindeysek yeniden çiz: Kayıt sekmesinde yazılan formu silmesin.
+      if(!state.loading && !state.needKey && state.activeTab === 'savings' && !state.editingRates && !state.editingSavingsPlan){ render(); }
+    }catch(e){ retryRatesLater(); /* çevrimdışı/geçici hata: bu arada yedek kur kullanılır */ }
+  }
   function categoryNames(){ return state.config.categories.map(function(c){ return c.name; }); }
   function isKnownCategory(name){ return categoryNames().indexOf(name) !== -1; }
 
@@ -629,9 +674,10 @@
     var perCategory = state.config.categories.map(function(c){
       var items = monthExpenses.filter(function(e){ return e.category === c.name; });
       var spent = sum(items.map(function(e){ return e.amount; }));
-      var pct = c.planned > 0 ? (spent / c.planned * 100) : (spent > 0 ? 100 : 0);
-      return {name:c.name, planned:c.planned, spent:spent, remaining:c.planned-spent, pct:pct, items:items, known:true};
-    });
+      var planned = plannedFor(c.name, c.planned, monthKey);
+      var pct = planned > 0 ? (spent / planned * 100) : (spent > 0 ? 100 : 0);
+      return {name:c.name, planned:planned, spent:spent, remaining:planned-spent, pct:pct, items:items, known:true};
+    }).filter(function(c){ return c.planned > 0 || c.spent > 0; });
     var orphanItems = monthExpenses.filter(function(e){ return !isKnownCategory(e.category); });
     if(orphanItems.length){
       var os = sum(orphanItems.map(function(e){ return e.amount; }));
@@ -643,7 +689,7 @@
     return sum(state.config.categories.filter(function(c){ return FIXED_CATEGORY_NAMES.indexOf(c.name) === -1; }).map(function(c){ return c.planned; }));
   }
   function computeSavingsSummary(){
-    var rates = state.config.currentRates;
+    var rates = activeRates();
     var totalActual = sum(state.savings.map(function(s){ return tlEquivalent(s, rates); }));
     var goal = state.config.savingsGoal || 0;
     var fixedByMonth = {};
@@ -660,7 +706,7 @@
     return { totalActual: totalActual, goal: goal, rows: rows, totalTarget: cumTarget, variableTotal: variableTotal };
   }
   function computePortfolioBreakdown(){
-    var rates = state.config.currentRates;
+    var rates = activeRates();
     var byInstrument = {};
     SAVINGS_INSTRUMENTS.forEach(function(i){ byInstrument[i] = {instrument:i, nativeAmount:0, tlAmount:0}; });
     state.savings.forEach(function(s){
@@ -715,21 +761,39 @@
   var API_URL = 'https://script.google.com/macros/s/AKfycbyzQlyovbKrzNjcyEkB-RwhAO9Ru7GRY1JNqsnUs4Y5kGh3dLrgQ_nOCY4yCsGidq4n/exec';
   function hasApi(){ return !!API_URL; }
 
+  // Aile şifresi: kodda değil, her cihazda bir kez girilip bu cihazda saklanır.
+  // Apps Script her istekte şifreyi kontrol eder; şifresiz istek veri döndürmez/yazmaz.
+  var KEY_STORAGE = 'butceDefteri.key';
+  function getKey(){ try{ return localStorage.getItem(KEY_STORAGE) || ''; }catch(e){ return ''; } }
+  function setKey(k){ try{ if(k){ localStorage.setItem(KEY_STORAGE, k); } else { localStorage.removeItem(KEY_STORAGE); } }catch(e){} }
+
+  // Tüm istekler POST: şifre URL'de görünmesin diye gövdede gider.
+  // Content-Type kasıtlı olarak ayarlanmıyor (Apps Script preflight'ı yanıtlamaz).
+  async function apiPost(body){
+    var res = await fetch(API_URL, {method:'POST', cache:'no-store', body: JSON.stringify(body)});
+    if(!res.ok){ return {httpError:'HTTP '+res.status}; }
+    return {data: await res.json()};
+  }
   async function apiLoad(){
     if(!hasApi()){ return {ok:false, reason:'Google Sheets bağlantısı ayarlanmadı'}; }
     try{
-      var res = await fetch(API_URL + '?action=load&_=' + Date.now(), {method:'GET', cache:'no-store'});
-      if(!res.ok){ return {ok:false, reason:'HTTP '+res.status}; }
-      return {ok:true, data: await res.json()};
+      var r = await apiPost({action:'load', key:getKey()});
+      if(r.httpError){ return {ok:false, reason:r.httpError}; }
+      var d = r.data;
+      if(d && d.error === 'unauthorized'){ return {ok:false, auth:true, reason:'şifre hatalı'}; }
+      // Beklenen biçimde değilse (ör. sunucu hatası) asla veri gibi kullanma: boş liste üzerine yazmayı önler.
+      if(!d || typeof d !== 'object' || !d.config || !Array.isArray(d.expenses)){ return {ok:false, reason:(d && d.error) || 'beklenmeyen sunucu yanıtı'}; }
+      return {ok:true, data:d};
     }catch(e){ return {ok:false, reason:(e && e.message) || 'ağ hatası'}; }
   }
   async function apiSave(payload){
     if(!hasApi()){ return {ok:false, reason:'Google Sheets bağlantısı ayarlanmadı'}; }
     try{
-      // Content-Type kasıtlı olarak ayarlanmıyor (Apps Script preflight'ı yanıtlamaz).
-      var res = await fetch(API_URL, {method:'POST', body: JSON.stringify(payload)});
-      if(!res.ok){ return {ok:false, reason:'HTTP '+res.status}; }
-      var data = await res.json();
+      var body = Object.assign({action:'save', key:getKey()}, payload);
+      var r = await apiPost(body);
+      if(r.httpError){ return {ok:false, reason:r.httpError}; }
+      var data = r.data;
+      if(data && data.error === 'unauthorized'){ return {ok:false, auth:true, reason:'şifre hatalı'}; }
       return {ok: !!(data && data.ok), reason: (data && data.error) || 'sunucu hatası'};
     }catch(e){ return {ok:false, reason:(e && e.message) || 'ağ hatası'}; }
   }
@@ -749,13 +813,18 @@
       state.saving = true; updateSyncPill();
       var before = state.expenses.length + state.incomes.length + state.savings.length;
       var loaded = await apiLoad();
-      if(loaded.ok && loaded.data){
+      var result;
+      if(!loaded.ok){
+        // Sunucudaki güncel veri okunamadan yazmak eşin kayıtlarını silebilir; bu yüzden yazmıyoruz.
+        result = loaded;
+        if(loaded.auth){ state.saving = false; requireKey('Şifre artık geçerli değil, tekrar girin.'); return result; }
+      } else {
         var d = loaded.data;
         state.expenses = mergeLists(d.expenses, state.expenses);
         state.incomes = mergeLists(d.incomes, state.incomes);
         state.savings = mergeLists(d.savings, state.savings);
+        result = await apiSave({ config: state.config, expenses: state.expenses, incomes: state.incomes, savings: state.savings });
       }
-      var result = await apiSave({ config: state.config, expenses: state.expenses, incomes: state.incomes, savings: state.savings });
       if(result.ok){
         state.createdIds = {}; state.deletedIds = {};
         var after = state.expenses.length + state.incomes.length + state.savings.length;
@@ -781,8 +850,14 @@
     if(txt){ txt.textContent = state.saving ? 'Kaydediliyor…' : (state.storageWarning ? 'Senkron hatası' : 'Senkron'); }
   }
 
+  function requireKey(msg){
+    setKey('');
+    state.needKey = true; state.keyError = msg || ''; state.loading = false;
+    render();
+  }
   async function loadAll(){
     state.createdIds = {}; state.deletedIds = {};
+    if(hasApi() && !getKey()){ requireKey(''); return; }
     if(!hasApi()){
       state.config = deepClone(DEFAULT_CONFIG);
       state.expenses = []; state.incomes = []; state.savings = [];
@@ -791,7 +866,9 @@
       state.loading = false; state.dashboardMonth = currentMonthKey(); render(); return;
     }
     var result = await apiLoad();
+    if(result.auth){ requireKey('Şifre hatalı.'); return; }
     if(result.ok){
+      state.needKey = false; state.keyError = '';
       var d = result.data || {};
       var nc = normalizeConfig(d.config);
       state.config = nc.config;
@@ -925,6 +1002,7 @@
   // ---------- render ----------
   function render(){
     if(state.loading){ app.innerHTML = '<div class="loading"><div class="spin"></div>Yükleniyor…</div>'; return; }
+    if(state.needKey){ app.innerHTML = renderKeyScreen(); bindKeyForm(); return; }
     document.querySelectorAll('.tab-btn, .bottom-nav button').forEach(function(b){ b.classList.toggle('active', b.getAttribute('data-tab') === state.activeTab); });
     var banner = state.storageWarning
       ? '<div class="warn-banner"><span class="ic">⚠</span><span style="flex:1;">' + escapeHtml(state.storageWarning) + '</span>'
@@ -934,6 +1012,26 @@
     app.innerHTML = banner + body + '<div class="version-tag">sürüm ' + escapeHtml(APP_VERSION) + '</div>';
     bindEvents();
     updateSyncPill();
+  }
+
+  function renderKeyScreen(){
+    return '<div class="card" style="max-width:420px;margin:30px auto;">'
+      + '<h2>Aile Şifresi</h2>'
+      + '<div class="footnote" style="margin-bottom:14px;">Bütçe verisi şifreyle korunuyor. Bu cihazda bir kez girmeniz yeterli.</div>'
+      + '<form id="keyForm" autocomplete="off">'
+      +   '<label for="keyInput">Şifre</label><input type="password" id="keyInput" autocomplete="current-password" required>'
+      +   '<button type="submit" class="submit-btn">Giriş</button>'
+      +   '<div class="field-error">'+escapeHtml(state.keyError||'')+'</div>'
+      + '</form></div>';
+  }
+  function bindKeyForm(){
+    var f = document.getElementById('keyForm'); if(!f) return;
+    var inp = document.getElementById('keyInput'); if(inp){ inp.focus(); }
+    f.onsubmit = function(ev){
+      ev.preventDefault();
+      var k = (inp.value || '').trim(); if(!k) return;
+      setKey(k); state.needKey = false; state.keyError = ''; state.loading = true; render(); loadAll();
+    };
   }
 
   function renderDeleteControl(type, id){
@@ -966,7 +1064,7 @@
     function row(item, type){
       var label, amt;
       if(type === 'sav'){
-        var tlEq = tlEquivalent(item, state.config.currentRates);
+        var tlEq = tlEquivalent(item, activeRates());
         var showTlEq = ['Altın (gram)','Dolar','Euro'].indexOf(item.instrument) !== -1;
         label = '<strong>'+escapeHtml(item.instrument || 'TL Nakit')+'</strong>' + (item.description ? ' <span class="desc">— '+escapeHtml(item.description)+'</span>' : '');
         amt = formatNativeAmount(item.instrument, item.amount) + (showTlEq ? ' <span style="color:var(--muted);font-weight:400;">≈'+fmtTRY(tlEq)+'</span>' : '');
@@ -1166,7 +1264,9 @@
 
   function renderPlanEditor(){
     var rows = state.config.categories.map(function(c, idx){
-      return '<div class="plan-row"><label for="plan_'+idx+'">'+escapeHtml(c.name)+'</label><input type="number" min="0" step="1" inputmode="decimal" class="num-input" id="plan_'+idx+'" value="'+c.planned+'"></div>';
+      var notes = PLAN_OVERRIDES.filter(function(o){ return o.name === c.name; }).map(function(o){ return o.note; });
+      var hint = notes.length ? '<span style="display:block;font-size:11.5px;color:var(--muted);font-weight:400;">'+escapeHtml(notes.join(' · '))+'</span>' : '';
+      return '<div class="plan-row"><label for="plan_'+idx+'">'+escapeHtml(c.name)+hint+'</label><input type="number" min="0" step="1" inputmode="decimal" class="num-input" id="plan_'+idx+'" value="'+c.planned+'"></div>';
     }).join('');
     return '<form id="planForm">' + rows + '<button type="submit" class="submit-btn">Planı Kaydet</button></form>';
   }
@@ -1199,7 +1299,7 @@
         + '</div></div>';
     }).join('');
     var portfolio = computePortfolioBreakdown();
-    var rates = state.config.currentRates;
+    var rates = activeRates();
     var ratesEditorHtml = state.editingRates ? renderRatesEditor() : '';
     var portfolioRows = state.editingRates ? '' : portfolio.list.filter(function(x){ return x.nativeAmount !== 0; }).map(function(x){
       return '<div class="cat-row"><div style="padding:12px 4px 12px 8px;">'
@@ -1210,8 +1310,14 @@
     }).join('');
     var portfolioEmpty = (!state.editingRates && portfolio.list.every(function(x){ return x.nativeAmount === 0; })) ? '<div class="empty-state"><span class="big">◌</span>Henüz birikim kaydı yok.</div>' : '';
     var ratesCard = '<div class="card">'
-      + '<div class="top-row"><h2>Portföy Dağılımı <small>Toplam '+fmtTRY(portfolio.grandTotal)+'</small></h2><button class="ghost-btn" id="toggleRatesEdit">'+(state.editingRates ? 'Vazgeç' : 'Kurları Güncelle')+'</button></div>'
-      + '<div class="footnote" style="margin-bottom:10px;">TL karşılıkları güncel kura göre: gram altın '+fmtTRY(rates.gramAltin)+' · dolar '+rates.usd.toLocaleString('tr-TR')+' ₺ · euro '+rates.eur.toLocaleString('tr-TR')+' ₺.</div>'
+      + '<div class="top-row"><h2>Portföy Dağılımı <small>Toplam '+fmtTRY(portfolio.grandTotal)+'</small></h2><button class="ghost-btn" id="toggleRatesEdit">'+(state.editingRates ? 'Vazgeç' : 'Yedek Kurlar')+'</button></div>'
+      + '<div class="footnote" style="margin-bottom:10px;">'
+      +   (state.liveRates
+            ? 'Canlı kur (alış, '+escapeHtml(state.liveRates.at)+'): '
+            : 'Canlı kur alınamadı, kayıtlı yedek kur kullanılıyor: ')
+      +   'gram altın '+fmtTRY(rates.gramAltin)+' · dolar '+rates.usd.toLocaleString('tr-TR', {maximumFractionDigits:2})+' ₺ · euro '+rates.eur.toLocaleString('tr-TR', {maximumFractionDigits:2})+' ₺.'
+      +   (state.editingRates ? ' Yedek kurlar yalnızca canlı kur alınamadığında kullanılır.' : '')
+      + '</div>'
       + ratesEditorHtml + portfolioRows + portfolioEmpty + '</div>';
     return goalCard + '<div class="card"><h2>Aylık Hedef Takibi</h2>' + capacityNote + planEditorHtml + rowsHtml + '</div>' + ratesCard;
   }
@@ -1395,9 +1501,10 @@
       window.location.replace(u.toString());
     };
   }
-  document.addEventListener('visibilitychange', function(){ if(!document.hidden){ checkForUpdate(); } });
+  document.addEventListener('visibilitychange', function(){ if(!document.hidden){ checkForUpdate(); fetchLiveRates(); } });
 
   bindStaticControls();
+  fetchLiveRates();
   loadAll();
   setTimeout(checkForUpdate, 2500);
 })();
